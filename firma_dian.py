@@ -93,13 +93,10 @@ def canonicalizar(elemento: etree._Element) -> bytes:
     """
     from io import BytesIO
     out = BytesIO()
-    elemento.getroottree().write_c14n(out, exclusive=True, with_comments=False)
-    # Si es un subelemento, canonicalizar solo ese elemento
-    out2 = BytesIO()
     etree.ElementTree(elemento).write_c14n(
-        out2, exclusive=True, with_comments=False
+        out, exclusive=True, with_comments=False
     )
-    return out2.getvalue()
+    return out.getvalue()
 
 
 def hash_sha256_b64(datos: bytes) -> str:
@@ -404,8 +401,8 @@ def crear_certificado_prueba(
         .issuer_name(issuer)
         .public_key(llave.public_key())
         .serial_number(x509.random_serial_number())
-        .not_valid_before(dt.datetime.utcnow())
-        .not_valid_after(dt.datetime.utcnow() + dt.timedelta(days=365))
+        .not_valid_before(dt.datetime.now(dt.timezone.utc))
+        .not_valid_after(dt.datetime.now(dt.timezone.utc) + dt.timedelta(days=365))
         .sign(llave, hashes.SHA256(), default_backend())
     )
 

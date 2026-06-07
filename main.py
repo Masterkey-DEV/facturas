@@ -1,27 +1,30 @@
 """
-API de Facturación Electrónica DIAN
+API de Facturacion Electronica DIAN
 ====================================
-FastAPI + lxml + cryptography
+FastAPI + lxml + cryptography + SQLite + WeasyPrint
 
 Endpoints:
-  POST /facturas          → genera, firma y envía factura a la DIAN
-  GET  /facturas/{numero} → consulta estado de una factura
-  GET  /empresa           → info de la empresa configurada
-  GET  /health            → estado de la API
+  POST   /facturas              → genera, firma, envia a DIAN, guarda PDF, envia email
+  GET    /facturas              → lista facturas generadas
+  GET    /facturas/{numero}     → consulta una factura
+  GET    /facturas/{numero}/pdf → descarga el PDF
+  GET    /facturas/{numero}/xml → descarga el XML firmado
+  GET    /empresa               → info de la empresa configurada
+  GET    /health                → estado de la API
 """
 
-import uuid
-import httpx
+import asyncio
 import logging
+import os
 from datetime import datetime
 from decimal import Decimal
 from typing import Optional
 
+from dotenv import load_dotenv
 from fastapi import FastAPI, HTTPException, status
-from fastapi.responses import JSONResponse
+from fastapi.responses import Response, JSONResponse
 from pydantic import BaseModel, EmailStr, field_validator
 
-# Importar los módulos que ya construimos
 from xml_generator import (
     Empresa,
     ItemFactura,
@@ -35,59 +38,64 @@ from firma_dian import CertificadoDigital, FirmadorXAdES, crear_certificado_prue
 
 from envio_soap import enviar_a_dian_async
 
-import os
+from database import FacturaDB
+from pdf_generator import generar_pdf
+from email_sender import enviar_factura_email
 
-logging.basicConfig(level=logging.INFO)
+# ── Configurar logging ─────────────────────────────
+
+logging.basicConfig(
+    level=logging.INFO,
+    format="%(asctime)s | %(levelname)-7s | %(name)s | %(message)s",
+)
 log = logging.getLogger("facturacion")
 
+# ── Cargar variables de entorno ────────────────────
 
-# ─────────────────────────────────────────────────────
-# CONFIGURACIÓN FIJA DE LA EMPRESA EMISORA
-# (en producción esto vendría de variables de entorno
-#  o una tabla de configuración en la BD)
-# ─────────────────────────────────────────────────────
+load_dotenv()
+
+
+def _env(key: str, default: str = "") -> str:
+    return os.getenv(key, default).strip()
+
+
+# ── Configuracion de la empresa ────────────────────
 
 EMPRESA_EMISORA = Empresa(
-    nit="900123456",
-    digito_verificacion="7",
-    razon_social="Mi Empresa SAS",
-    nombre_comercial="Mi Empresa",
-    direccion="Calle 10 # 5-23",
-    ciudad="Cali",
-    departamento_codigo="76",  # 76 = Valle del Cauca
+    nit=_env("NIT_EMPRESA", "900123456"),
+    digito_verificacion=_env("DV_EMPRESA", "7"),
+    razon_social=_env("RAZON_SOCIAL", "Mi Empresa SAS"),
+    nombre_comercial=_env("NOMBRE_COMERCIAL", "Mi Empresa"),
+    direccion=_env("DIRECCION_EMPRESA", "Calle 10 # 5-23"),
+    ciudad=_env("CIUDAD_EMPRESA", "Cali"),
+    departamento_codigo=_env("DEPARTAMENTO_CODIGO", "76"),
     pais_codigo="CO",
-    regimen="O-13",  # Responsable de IVA
-    correo="facturacion@miempresa.com",
-    telefono="3001234567",
+    regimen=_env("REGIMEN", "O-13"),
+    correo=_env("CORREO_EMPRESA", "facturacion@miempresa.com"),
+    telefono=_env("TELEFONO_EMPRESA", "3001234567"),
 )
 
 CONFIG_DIAN = {
-    # Ambiente: "1"=producción, "2"=pruebas
-    "ambiente": "2",
-    # Clave técnica entregada por la DIAN al registrar el software
-    "clave_tecnica": "fc8eac422eba16e22ffd8c6f94b3f40a6e38162c",
-    # URL inventada para pruebas (en producción sería el WS SOAP de la DIAN)
-    "url_dian": "https://vpfe-hab.dian.gov.co/WcfDianCustomerServices.svc",
-    # Prefijo autorizado por la DIAN en MUISCA
-    "prefijo": "SETP",
+    "ambiente": _env("AMBIENTE_DIAN", "2"),
+    "clave_tecnica": _env("CLAVE_TECNICA", "fc8eac422eba16e22ffd8c6f94b3f40a6e38162c"),
+    "url_dian": _env("URL_DIAN", "https://vpfe-hab.dian.gov.co/WcfDianCustomerServices.svc"),
+    "prefijo": _env("PREFIJO", "SETP"),
 }
 
-# Consecutivo en memoria (en producción esto va en la BD)
-_consecutivo_actual = 990000000
+CONFIG_SMTP = {
+    "host": _env("SMTP_HOST", ""),
+    "port": int(_env("SMTP_PORT", "587")),
+    "user": _env("SMTP_USER", ""),
+    "password": _env("SMTP_PASSWORD", ""),
+    "from": _env("SMTP_FROM", ""),
+}
 
+CONSECUTIVO_INICIAL = int(_env("CONSECUTIVO_INICIAL", "990000000"))
 
-def siguiente_consecutivo() -> str:
-    global _consecutivo_actual
-    _consecutivo_actual += 1
-    return str(_consecutivo_actual)
+# ── Inicializar modulos ────────────────────────────
 
-
-# ─────────────────────────────────────────────────────
-# CERTIFICADO DIGITAL
-# ─────────────────────────────────────────────────────
-
-CERT_PATH = "certificado_prueba.p12"
-CERT_PASS = "prueba123"
+CERT_PATH = _env("CERT_PATH", "certificado_prueba.p12")
+CERT_PASS = _env("CERT_PASSWORD", "prueba123")
 
 if not os.path.exists(CERT_PATH):
     log.info("Creando certificado de prueba...")
@@ -96,17 +104,74 @@ if not os.path.exists(CERT_PATH):
 certificado = CertificadoDigital(CERT_PATH, CERT_PASS)
 firmador = FirmadorXAdES(certificado)
 generador = GeneradorXMLFactura()
+db = FacturaDB(_env("DB_PATH", "facturas.db"))
 
 log.info(f"Certificado cargado: {certificado.issuer_name}")
+log.info(f"Base de datos: {db.db_path}")
 
 
-# ─────────────────────────────────────────────────────
-# SCHEMAS PYDANTIC (lo que recibe la API)
-# ─────────────────────────────────────────────────────
+# ── Función de background: PDF + email ─────────────
+
+async def _generar_y_enviar_pdf(
+    factura: Factura,
+    cufe: str,
+    xml_firmado: bytes,
+    items_data: list[dict],
+    receptor_correo: Optional[str],
+):
+    """Tarea en background: genera PDF, guarda en BD y envia por email."""
+    try:
+        pdf_bytes = await asyncio.to_thread(
+            generar_pdf,
+            numero_factura=factura.numero_factura,
+            cufe=cufe,
+            fecha_emision=factura.fecha_emision.isoformat(),
+            emisor_nombre=EMPRESA_EMISORA.razon_social,
+            emisor_nit=EMPRESA_EMISORA.nit,
+            emisor_direccion=EMPRESA_EMISORA.direccion,
+            emisor_ciudad=EMPRESA_EMISORA.ciudad,
+            emisor_telefono=EMPRESA_EMISORA.telefono or "",
+            emisor_correo=EMPRESA_EMISORA.correo or "",
+            receptor_nombre=factura.receptor.razon_social,
+            receptor_nit=factura.receptor.nit,
+            receptor_direccion=factura.receptor.direccion or "",
+            receptor_ciudad=factura.receptor.ciudad or "",
+            receptor_correo=receptor_correo,
+            items=items_data,
+            subtotal=str(factura.total_sin_iva),
+            total_iva=str(factura.total_iva),
+            total_a_pagar=str(factura.total_a_pagar),
+            nota=factura.nota,
+            forma_pago=factura.forma_pago,
+            medio_pago=factura.medio_pago,
+        )
+
+        db.guardar_pdf(factura.numero_factura, pdf_bytes)
+        log.info(f"PDF guardado para factura {factura.numero_factura}")
+
+        if receptor_correo and CONFIG_SMTP["host"]:
+            await asyncio.to_thread(
+                enviar_factura_email,
+                destinatario=receptor_correo,
+                numero_factura=factura.numero_factura,
+                pdf_bytes=pdf_bytes,
+                smtp_host=CONFIG_SMTP["host"],
+                smtp_port=CONFIG_SMTP["port"],
+                smtp_user=CONFIG_SMTP["user"],
+                smtp_password=CONFIG_SMTP["password"],
+                smtp_from=CONFIG_SMTP["from"],
+                cufe=cufe,
+            )
+
+    except Exception as e:
+        log.error(f"Error en tarea background (PDF/email): {e}")
+
+
+# ── Schemas Pydantic ───────────────────────────────
 
 
 class ImpuestoRequest(BaseModel):
-    codigo: str = "01"  # "01"=IVA, "04"=INC, "ZZ"=no aplica
+    codigo: str = "01"
     porcentaje: Decimal = Decimal("19.00")
 
     @field_validator("codigo")
@@ -133,7 +198,7 @@ class ItemRequest(BaseModel):
 
 
 class ReceptorRequest(BaseModel):
-    tipo_documento: str = "13"  # 13=cédula, 31=NIT, 22=pasaporte
+    tipo_documento: str = "13"
     numero_documento: str
     nombre: str
     correo: Optional[EmailStr] = None
@@ -144,30 +209,24 @@ class ReceptorRequest(BaseModel):
     @field_validator("tipo_documento")
     @classmethod
     def validar_tipo_doc(cls, v):
-        validos = ("13", "31", "22", "41", "42", "50", "91")
-        if v not in validos:
-            raise ValueError(f"tipo_documento debe ser uno de: {validos}")
+        if v not in ("13", "31", "22", "41", "42", "50", "91"):
+            raise ValueError(f"tipo_documento debe ser uno de: 13,31,22,41,42,50,91")
         return v
 
 
 class FacturaRequest(BaseModel):
     receptor: ReceptorRequest
     items: list[ItemRequest]
-    forma_pago: str = "1"  # 1=contado, 2=crédito
-    medio_pago: str = "10"  # 10=efectivo, 42=débito, 48=tarjeta
+    forma_pago: str = "1"
+    medio_pago: str = "10"
     nota: Optional[str] = None
 
     @field_validator("items")
     @classmethod
     def al_menos_un_item(cls, v):
         if not v:
-            raise ValueError("Debe incluir al menos un ítem")
+            raise ValueError("Debe incluir al menos un item")
         return v
-
-
-# ─────────────────────────────────────────────────────
-# SCHEMAS DE RESPUESTA
-# ─────────────────────────────────────────────────────
 
 
 class TotalesResponse(BaseModel):
@@ -186,30 +245,29 @@ class FacturaResponse(BaseModel):
     totales: TotalesResponse
     xml_bytes: int
 
-    # ── Código de producción (descomentar cuando tengas el WS real) ──
-    # envelope = construir_soap_envelope(xml_firmado)
-    # async with httpx.AsyncClient(timeout=30) as client:
-    #     resp = await client.post(
-    #         url,
-    #         content=envelope,
-    #         headers={"Content-Type": "text/xml; charset=utf-8",
-    #                  "SOAPAction": "http://wcf.dian.colombia/IWcfDianCustomerServices/SendBillSync"},
-    #     )
-    # return parsear_application_response(resp.content)
+
+class FacturaListItem(BaseModel):
+    numero_factura: str
+    cufe: str
+    fecha_emision: str
+    receptor_nit: str
+    receptor_nombre: str
+    total_a_pagar: str
+    estado_dian: str
+    pdf_enviado: bool
+    created_at: str
 
 
-# ─────────────────────────────────────────────────────
-# APP FASTAPI
-# ─────────────────────────────────────────────────────
+# ── App FastAPI ────────────────────────────────────
 
 app = FastAPI(
-    title="API Facturación Electrónica DIAN",
-    description="Genera, firma y envía facturas electrónicas a la DIAN (UBL 2.1 / Anexo Técnico v1.9)",
-    version="1.0.0",
+    title="API Facturacion Electronica DIAN",
+    description="Genera, firma y envia facturas electronicas a la DIAN (UBL 2.1 / XAdES-EPES). Incluye generacion de PDF y envio por email.",
+    version="2.0.0",
 )
 
 
-# ── GET /health ───────────────────────────────────────
+# ── GET /health ────────────────────────────────────
 
 
 @app.get("/health", tags=["Sistema"])
@@ -218,15 +276,22 @@ def health():
         "status": "ok",
         "empresa": EMPRESA_EMISORA.razon_social,
         "nit": EMPRESA_EMISORA.nit,
-        "ambiente": "pruebas" if CONFIG_DIAN["ambiente"] == "2" else "producción",
+        "ambiente": "pruebas" if CONFIG_DIAN["ambiente"] == "2" else "produccion",
         "certificado": certificado.issuer_name,
+        "facturas_emitidas": db.total_facturas(),
+        "pdf_pendientes": db.total_facturas()
+        - sum(
+            1
+            for f in db.listar_facturas(limit=99999)
+            if f["pdf_enviado"]
+        ),
     }
 
 
-# ── GET /empresa ──────────────────────────────────────
+# ── GET /empresa ───────────────────────────────────
 
 
-@app.get("/empresa", tags=["Configuración"])
+@app.get("/empresa", tags=["Configuracion"])
 def obtener_empresa():
     return {
         "nit": EMPRESA_EMISORA.nit,
@@ -237,28 +302,25 @@ def obtener_empresa():
         "regimen": EMPRESA_EMISORA.regimen,
         "ambiente_dian": CONFIG_DIAN["ambiente"],
         "prefijo": CONFIG_DIAN["prefijo"],
+        "smtp_configurado": bool(CONFIG_SMTP["host"]),
     }
 
 
-# ── POST /facturas ────────────────────────────────────
+# ── POST /facturas ─────────────────────────────────
 
 
 @app.post(
     "/facturas",
     response_model=FacturaResponse,
     status_code=status.HTTP_201_CREATED,
-    tags=["Facturación"],
-    summary="Generar y enviar factura electrónica a la DIAN",
+    tags=["Facturacion"],
+    summary="Generar y enviar factura electronica a la DIAN",
 )
 async def crear_factura(datos: FacturaRequest):
-    """
-    Recibe los datos del receptor e ítems, genera el XML UBL 2.1,
-    lo firma con XAdES-EPES y lo envía al servicio de la DIAN.
+    """Recibe los datos del receptor e items, genera XML UBL 2.1,
+    firma con XAdES-EPES, envia a la DIAN, genera PDF y envia por email."""
 
-    Retorna el número de factura, CUFE y estado de validación.
-    """
-
-    # ── 1. Construir receptor ─────────────────────────
+    # ── 1. Construir receptor ─────────────────────
     receptor = Empresa(
         nit=datos.receptor.numero_documento,
         digito_verificacion="0",
@@ -272,13 +334,13 @@ async def crear_factura(datos: FacturaRequest):
         correo=str(datos.receptor.correo) if datos.receptor.correo else None,
     )
 
-    # ── 2. Construir ítems con cálculo de impuestos ───
+    # ── 2. Construir items ────────────────────────
     items = []
+    items_data = []
     for i, item_req in enumerate(datos.items, start=1):
         base = (item_req.cantidad * item_req.precio_unitario).quantize(Decimal("0.01"))
         imp = item_req.impuesto
         valor_impuesto = Decimal("0.00")
-
         if imp.codigo != "ZZ":
             valor_impuesto = (base * imp.porcentaje / 100).quantize(Decimal("0.01"))
 
@@ -299,9 +361,22 @@ async def crear_factura(datos: FacturaRequest):
                 ],
             )
         )
+        items_data.append({
+            "numero_linea": i,
+            "descripcion": item_req.descripcion,
+            "cantidad": str(item_req.cantidad),
+            "precio_unitario": str(item_req.precio_unitario),
+            "unidad": item_req.unidad,
+            "impuesto_codigo": imp.codigo,
+            "impuesto_porcentaje": str(imp.porcentaje),
+            "impuesto_base": str(base),
+            "impuesto_valor": str(valor_impuesto),
+        })
 
-    # ── 3. Construir factura ──────────────────────────
-    consecutivo = siguiente_consecutivo()
+    # ── 3. Construir factura ──────────────────────
+    consecutivo = db.obtener_consecutivo(
+        CONFIG_DIAN["prefijo"], CONSECUTIVO_INICIAL
+    )
     factura = Factura(
         prefijo=CONFIG_DIAN["prefijo"],
         consecutivo=consecutivo,
@@ -319,7 +394,7 @@ async def crear_factura(datos: FacturaRequest):
     cufe = calcular_cufe(factura)
     log.info(f"Generando factura {factura.numero_factura} | CUFE: {cufe[:20]}...")
 
-    # ── 4. Generar XML ────────────────────────────────
+    # ── 4. Generar XML ────────────────────────────
     try:
         xml_sin_firma = generador.generar(factura)
     except Exception as e:
@@ -329,7 +404,7 @@ async def crear_factura(datos: FacturaRequest):
             detail=f"Error generando XML: {str(e)}",
         )
 
-    # ── 5. Firmar XML ─────────────────────────────────
+    # ── 5. Firmar XML ─────────────────────────────
     try:
         xml_firmado = firmador.firmar_xml(xml_sin_firma)
     except Exception as e:
@@ -341,12 +416,12 @@ async def crear_factura(datos: FacturaRequest):
 
     log.info(f"XML firmado: {len(xml_firmado)} bytes")
 
-    # ── 6. Enviar a la DIAN ───────────────────────────
+    # ── 6. Enviar a la DIAN ───────────────────────
     try:
         respuesta_dian = await enviar_a_dian_async(
             xml_firmado,
             ambiente=CONFIG_DIAN["ambiente"],
-            url_dian=CONFIG_DIAN.get("url_dian"),  # opcional, si quieres override
+            url_dian=CONFIG_DIAN.get("url_dian"),
             timeout=30.0,
             nombre_archivo=f"{factura.numero_factura}.xml",
         )
@@ -354,21 +429,53 @@ async def crear_factura(datos: FacturaRequest):
         log.error(f"Error enviando a DIAN: {e}")
         raise HTTPException(
             status_code=status.HTTP_502_BAD_GATEWAY,
-            detail=f"Error comunicándose con la DIAN: {str(e)}",
+            detail=f"Error comunicandose con la DIAN: {str(e)}",
         )
 
     aprobada = respuesta_dian["codigo"] == "00"
     log.info(
-        f"Factura {factura.numero_factura} → DIAN: "
+        f"Factura {factura.numero_factura} -> DIAN: "
         f"{'APROBADA' if aprobada else 'RECHAZADA'} | {respuesta_dian['descripcion']}"
     )
 
-    # ── 7. Retornar resultado ─────────────────────────
+    estado_dian = "VALIDADA" if aprobada else "RECHAZADA"
+
+    # ── 7. Guardar en BD ──────────────────────────
+    db.guardar_factura(
+        numero_factura=factura.numero_factura,
+        cufe=cufe,
+        fecha_emision=factura.fecha_emision.isoformat(),
+        emisor_nit=EMPRESA_EMISORA.nit,
+        emisor_nombre=EMPRESA_EMISORA.razon_social,
+        receptor_tipo_doc=datos.receptor.tipo_documento,
+        receptor_nit=datos.receptor.numero_documento,
+        receptor_nombre=datos.receptor.nombre,
+        receptor_correo=str(datos.receptor.correo) if datos.receptor.correo else None,
+        total_sin_iva=str(factura.total_sin_iva),
+        total_iva=str(factura.total_iva),
+        total_a_pagar=str(factura.total_a_pagar),
+        moneda="COP",
+        forma_pago=datos.forma_pago,
+        medio_pago=datos.medio_pago,
+        nota=datos.nota,
+        estado_dian=estado_dian,
+        mensaje_dian=respuesta_dian["descripcion"],
+        xml_firmado=xml_firmado,
+        items=items_data,
+    )
+
+    # ── 8. PDF + Email en background ──────────────
+    receptor_correo = str(datos.receptor.correo) if datos.receptor.correo else None
+    asyncio.create_task(
+        _generar_y_enviar_pdf(factura, cufe, xml_firmado, items_data, receptor_correo)
+    )
+
+    # ── 9. Retornar resultado ─────────────────────
     return FacturaResponse(
         numero_factura=factura.numero_factura,
         cufe=cufe,
         fecha_emision=factura.fecha_emision.isoformat(),
-        estado_dian="VALIDADA" if aprobada else "RECHAZADA",
+        estado_dian=estado_dian,
         mensaje_dian=respuesta_dian["descripcion"],
         totales=TotalesResponse(
             subtotal=f"{factura.total_sin_iva:,.2f}",
@@ -379,18 +486,126 @@ async def crear_factura(datos: FacturaRequest):
     )
 
 
-# ── GET /facturas/{numero} ────────────────────────────
+# ── GET /facturas ──────────────────────────────────
 
 
-@app.get("/facturas/{numero_factura}", tags=["Facturación"])
+@app.get("/facturas", tags=["Facturacion"], response_model=list[FacturaListItem])
+def listar_facturas(limit: int = 50, offset: int = 0):
+    """Lista las facturas emitidas, ordenadas por fecha (mas reciente primero)."""
+    rows = db.listar_facturas(limit=limit, offset=offset)
+    return [
+        FacturaListItem(
+            numero_factura=r["numero_factura"],
+            cufe=r["cufe"],
+            fecha_emision=r["fecha_emision"],
+            receptor_nit=r["receptor_nit"],
+            receptor_nombre=r["receptor_nombre"],
+            total_a_pagar=r["total_a_pagar"],
+            estado_dian=r["estado_dian"],
+            pdf_enviado=bool(r["pdf_enviado"]),
+            created_at=r["created_at"],
+        )
+        for r in rows
+    ]
+
+
+# ── GET /facturas/{numero} ─────────────────────────
+
+
+@app.get("/facturas/{numero_factura}", tags=["Facturacion"])
 def consultar_factura(numero_factura: str):
-    """
-    Consulta el estado de una factura por su número.
-    En producción esto consultaría la BD o el WS de la DIAN.
-    """
-    # Placeholder — en producción consulta tu BD
+    """Consulta el detalle completo de una factura por su numero."""
+    factura = db.obtener_factura(numero_factura)
+    if not factura:
+        raise HTTPException(status_code=404, detail="Factura no encontrada")
+
+    factura.pop("xml_firmado", None)
+    factura.pop("pdf", None)
+
     return {
-        "numero_factura": numero_factura,
-        "mensaje": "En producción aquí consultas el estado en tu BD o en la DIAN",
-        "url_consulta_dian": f"https://catalogo-vpfe-hab.dian.gov.co/document/searchqr?documentkey={numero_factura}",
+        "numero_factura": factura["numero_factura"],
+        "cufe": factura["cufe"],
+        "fecha_emision": factura["fecha_emision"],
+        "emisor": {
+            "nit": factura["emisor_nit"],
+            "nombre": factura["emisor_nombre"],
+        },
+        "receptor": {
+            "tipo_documento": factura["receptor_tipo_doc"],
+            "nit": factura["receptor_nit"],
+            "nombre": factura["receptor_nombre"],
+            "correo": factura["receptor_correo"],
+        },
+        "items": [
+            {
+                "numero_linea": i["numero_linea"],
+                "descripcion": i["descripcion"],
+                "cantidad": i["cantidad"],
+                "precio_unitario": i["precio_unitario"],
+                "unidad": i["unidad"],
+                "impuesto": {
+                    "codigo": i["impuesto_codigo"],
+                    "porcentaje": i["impuesto_porcentaje"],
+                    "base": i["impuesto_base"],
+                    "valor": i["impuesto_valor"],
+                },
+            }
+            for i in (factura.get("items") or [])
+        ],
+        "totales": {
+            "subtotal": factura["total_sin_iva"],
+            "total_iva": factura["total_iva"],
+            "total_a_pagar": factura["total_a_pagar"],
+            "moneda": factura["moneda"],
+        },
+        "estado_dian": factura["estado_dian"],
+        "mensaje_dian": factura["mensaje_dian"],
+        "pdf_enviado": bool(factura["pdf_enviado"]),
+        "url_consulta_dian": f"https://catalogo-vpfe.dian.gov.co/document/searchqr?documentkey={factura['cufe']}",
     }
+
+
+# ── GET /facturas/{numero}/pdf ─────────────────────
+
+
+@app.get("/facturas/{numero_factura}/pdf", tags=["Facturacion"])
+def descargar_pdf(numero_factura: str):
+    """Descarga el PDF de la factura."""
+    factura = db.obtener_factura(numero_factura)
+    if not factura:
+        raise HTTPException(status_code=404, detail="Factura no encontrada")
+
+    pdf_bytes = db.obtener_pdf(numero_factura)
+    if not pdf_bytes:
+        raise HTTPException(status_code=404, detail="PDF aun no generado")
+
+    return Response(
+        content=pdf_bytes,
+        media_type="application/pdf",
+        headers={
+            "Content-Disposition": f"attachment; filename={numero_factura}.pdf"
+        },
+    )
+
+
+# ── GET /facturas/{numero}/xml ─────────────────────
+
+
+@app.get("/facturas/{numero_factura}/xml", tags=["Facturacion"])
+def descargar_xml(numero_factura: str):
+    """Descarga el XML firmado de la factura."""
+    factura = db.obtener_factura(numero_factura)
+    if not factura:
+        raise HTTPException(status_code=404, detail="Factura no encontrada")
+
+    xml_bytes = db.obtener_xml(numero_factura)
+    if not xml_bytes:
+        raise HTTPException(status_code=404, detail="XML no encontrado")
+
+    return Response(
+        content=xml_bytes,
+        media_type="application/xml",
+        headers={
+            "Content-Disposition": f"attachment; filename={numero_factura}.xml"
+        },
+    )

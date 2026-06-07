@@ -353,8 +353,9 @@ class GeneradorXMLFactura:
             sub(subtotal, cbc, "TaxAmount", f"{total_imp:.2f}",
                 currencyID=factura.moneda)
             category = etree.SubElement(subtotal, cac("TaxCategory"))
-            porcentaje = (total_imp / bases_agrupadas[codigo] * 100).quantize(
-                Decimal("0.01")) if bases_agrupadas[codigo] else Decimal("0")
+            base = bases_agrupadas[codigo]
+            porcentaje = ((total_imp / base * 100).quantize(Decimal("0.01"))
+                          if base else Decimal("0"))
             sub(category, cbc, "Percent", f"{porcentaje:.2f}")
             scheme = etree.SubElement(category, cac("TaxScheme"))
             sub(scheme, cbc, "ID", codigo)
