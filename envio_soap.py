@@ -108,10 +108,17 @@ def parsear_respuesta_dian(respuesta_xml: bytes) -> Dict[str, Any]:
     if uuid_elem is not None:
         cufe = uuid_elem.text
 
+    # Track ID: cbc:ID del ApplicationResponse (identificador de la transacción DIAN)
+    track_id = None
+    id_elem = root.find(".//cbc:ID", namespaces=ns)
+    if id_elem is not None:
+        track_id = id_elem.text
+
     return {
         "codigo": codigo,
         "descripcion": descripcion,
         "cufe": cufe,
+        "track_id": track_id,
         "application_response_xml": etree.tostring(root, encoding="unicode", pretty_print=True),
     }
 

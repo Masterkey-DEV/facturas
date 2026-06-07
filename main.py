@@ -22,6 +22,7 @@ from typing import Optional
 
 from dotenv import load_dotenv
 from fastapi import FastAPI, HTTPException, status
+from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import Response, JSONResponse
 from pydantic import BaseModel, EmailStr, field_validator
 
@@ -239,6 +240,7 @@ class TotalesResponse(BaseModel):
 class FacturaResponse(BaseModel):
     numero_factura: str
     cufe: str
+    track_id: Optional[str] = None
     fecha_emision: str
     estado_dian: str
     mensaje_dian: str
@@ -264,6 +266,14 @@ app = FastAPI(
     title="API Facturacion Electronica DIAN",
     description="Genera, firma y envia facturas electronicas a la DIAN (UBL 2.1 / XAdES-EPES). Incluye generacion de PDF y envio por email.",
     version="2.0.0",
+)
+
+app.add_middleware(
+    CORSMiddleware,
+    allow_origins=["*"],
+    allow_credentials=True,
+    allow_methods=["*"],
+    allow_headers=["*"],
 )
 
 
@@ -441,6 +451,7 @@ async def crear_factura(datos: FacturaRequest):
     estado_dian = "VALIDADA" if aprobada else "RECHAZADA"
 
     # ── 7. Guardar en BD ──────────────────────────
+    track_id = respuesta_dian.get("track_id")
     db.guardar_factura(
         numero_factura=factura.numero_factura,
         cufe=cufe,
@@ -460,6 +471,7 @@ async def crear_factura(datos: FacturaRequest):
         nota=datos.nota,
         estado_dian=estado_dian,
         mensaje_dian=respuesta_dian["descripcion"],
+        track_id=track_id,
         xml_firmado=xml_firmado,
         items=items_data,
     )
@@ -474,6 +486,7 @@ async def crear_factura(datos: FacturaRequest):
     return FacturaResponse(
         numero_factura=factura.numero_factura,
         cufe=cufe,
+        track_id=track_id,
         fecha_emision=factura.fecha_emision.isoformat(),
         estado_dian=estado_dian,
         mensaje_dian=respuesta_dian["descripcion"],

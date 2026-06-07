@@ -45,6 +45,7 @@ class FacturaDB:
                     nota TEXT,
                     estado_dian TEXT NOT NULL DEFAULT 'pendiente',
                     mensaje_dian TEXT,
+                    track_id TEXT,
                     xml_firmado BLOB,
                     pdf BLOB,
                     pdf_enviado INTEGER DEFAULT 0,
@@ -77,6 +78,10 @@ class FacturaDB:
                 CREATE INDEX IF NOT EXISTS idx_facturas_fecha ON facturas(fecha_emision);
                 CREATE INDEX IF NOT EXISTS idx_items_factura ON factura_items(factura_id);
             """)
+            try:
+                conn.execute("ALTER TABLE facturas ADD COLUMN track_id TEXT")
+            except sqlite3.OperationalError:
+                pass
 
     # ── Consecutivo ─────────────────────────────────
 
@@ -123,6 +128,7 @@ class FacturaDB:
         nota: Optional[str],
         estado_dian: str,
         mensaje_dian: Optional[str],
+        track_id: Optional[str],
         xml_firmado: bytes,
         items: list[dict],
     ) -> int:
@@ -134,15 +140,15 @@ class FacturaDB:
                     receptor_tipo_doc, receptor_nit, receptor_nombre, receptor_correo,
                     total_sin_iva, total_iva, total_a_pagar, moneda,
                     forma_pago, medio_pago, nota,
-                    estado_dian, mensaje_dian, xml_firmado
-                ) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
+                    estado_dian, mensaje_dian, track_id, xml_firmado
+                ) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
                 (
                     numero_factura, cufe, fecha_emision,
                     emisor_nit, emisor_nombre,
                     receptor_tipo_doc, receptor_nit, receptor_nombre, receptor_correo,
                     total_sin_iva, total_iva, total_a_pagar, moneda,
                     forma_pago, medio_pago, nota,
-                    estado_dian, mensaje_dian, xml_firmado,
+                    estado_dian, mensaje_dian, track_id, xml_firmado,
                 ),
             )
             factura_id = cur.lastrowid
