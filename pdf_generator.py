@@ -4,6 +4,7 @@ Usa WeasyPrint para convertir HTML a PDF, con codigo QR del CUFE.
 """
 
 import base64
+import html
 import io
 import logging
 from datetime import datetime
@@ -86,17 +87,19 @@ def generar_html_factura(
         "ZZ": "Otro",
     }
 
+    esc = lambda v: html.escape(str(v) if v is not None else "", quote=True)
+
     filas_items = ""
     for item in items:
         subtotal_linea = float(item["cantidad"]) * float(item["precio_unitario"])
         filas_items += f"""
         <tr>
-            <td>{item['numero_linea']}</td>
-            <td>{item['descripcion']}</td>
-            <td>{item['cantidad']} {item.get('unidad','EA')}</td>
+            <td>{esc(item['numero_linea'])}</td>
+            <td>{esc(item['descripcion'])}</td>
+            <td>{esc(item['cantidad'])} {esc(item.get('unidad', 'EA'))}</td>
             <td class="num">${float(item['precio_unitario']):,.2f}</td>
-            <td class="num">{item.get('impuesto_porcentaje','0')}%</td>
-            <td class="num">${float(item.get('impuesto_valor','0')):,.2f}</td>
+            <td class="num">{esc(item.get('impuesto_porcentaje', '0'))}%</td>
+            <td class="num">${float(item.get('impuesto_valor', '0')):,.2f}</td>
             <td class="num">${subtotal_linea:,.2f}</td>
         </tr>"""
 
@@ -135,33 +138,33 @@ def generar_html_factura(
 <div class="header">
   <div>
     <h1>FACTURA ELECTRONICA</h1>
-    <p style="margin:1mm 0;font-size:9pt;">{emisor_nombre} | NIT {emisor_nit}</p>
+    <p style="margin:1mm 0;font-size:9pt;">{esc(emisor_nombre)} | NIT {esc(emisor_nit)}</p>
   </div>
   <div class="num">
-    <p style="font-size:12pt;font-weight:bold;margin:0;">{numero_factura}</p>
-    <p style="margin:1mm 0;">Fecha: {fecha_emision[:10]}</p>
-    <p style="margin:1mm 0;">{formas_pago.get(forma_pago, forma_pago)}</p>
+    <p style="font-size:12pt;font-weight:bold;margin:0;">{esc(numero_factura)}</p>
+    <p style="margin:1mm 0;">Fecha: {esc(fecha_emision[:10])}</p>
+    <p style="margin:1mm 0;">{esc(formas_pago.get(forma_pago, forma_pago))}</p>
   </div>
 </div>
 
 <div class="info-box">
   <div class="box">
     <h3>Emisor</h3>
-    <p><strong>{emisor_nombre}</strong></p>
-    <p>NIT: {emisor_nit}</p>
-    <p>{emisor_direccion}</p>
-    <p>{emisor_ciudad}, Colombia</p>
-    <p>Tel: {emisor_telefono}</p>
-    <p>{emisor_correo}</p>
+    <p><strong>{esc(emisor_nombre)}</strong></p>
+    <p>NIT: {esc(emisor_nit)}</p>
+    <p>{esc(emisor_direccion)}</p>
+    <p>{esc(emisor_ciudad)}, Colombia</p>
+    <p>Tel: {esc(emisor_telefono)}</p>
+    <p>{esc(emisor_correo)}</p>
   </div>
   <div class="box">
     <h3>Receptor</h3>
-    <p><strong>{receptor_nombre}</strong></p>
-    <p>NIT/CC: {receptor_nit}</p>
-    <p>{receptor_direccion}</p>
-    <p>{receptor_ciudad}, Colombia</p>
-    <p>{receptor_correo or ''}</p>
-    <p>Medio de pago: {medios_pago.get(medio_pago, medio_pago)}</p>
+    <p><strong>{esc(receptor_nombre)}</strong></p>
+    <p>NIT/CC: {esc(receptor_nit)}</p>
+    <p>{esc(receptor_direccion)}</p>
+    <p>{esc(receptor_ciudad)}, Colombia</p>
+    <p>{esc(receptor_correo or '')}</p>
+    <p>Medio de pago: {esc(medios_pago.get(medio_pago, medio_pago))}</p>
   </div>
 </div>
 
@@ -185,16 +188,16 @@ def generar_html_factura(
 <table class="totals">
   <tr><td class="label">Subtotal:</td><td class="num">{_format_money(subtotal)}</td></tr>
   <tr><td class="label">IVA:</td><td class="num">{_format_money(total_iva)}</td></tr>
-  <tr><td class="label total-final">TOTAL A PAGAR:</td><td class="num total-final">{_format_money(total_a_pagar)} {moneda}</td></tr>
+  <tr><td class="label total-final">TOTAL A PAGAR:</td><td class="num total-final">{_format_money(total_a_pagar)} {esc(moneda)}</td></tr>
 </table>
 
-{f'<div class="nota"><strong>Nota:</strong> {nota}</div>' if nota else ''}
+{f'<div class="nota"><strong>Nota:</strong> {esc(nota)}</div>' if nota else ''}
 
 <div class="footer">
   <div>
     <p>Factura electronica generada conforme a la Resolucion DIAN 000165 de 2023</p>
     <p>Software propio registrado ante la DIAN | UBL 2.1 | XAdES-EPES</p>
-    <p class="cufe">CUFE: {cufe}</p>
+    <p class="cufe">CUFE: {esc(cufe)}</p>
   </div>
   <div class="qr-section">
     <img src="data:image/png;base64,{qr_base64}" alt="QR CUFE">

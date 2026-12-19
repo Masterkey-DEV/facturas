@@ -1,3 +1,4 @@
+# Python
 __pycache__/
 *.py[cod]
 *$py.class
@@ -8,3 +9,43 @@ __pycache__/
 htmlcov/
 venv/
 .venv/
+
+# Variables de entorno y secretos (solo se versiona .env.example)
+.env
+.env.*
+!.env.example
+
+# Certificados digitales y llaves privadas
+*.p12
+*.pfx
+*.pem
+*.key
+*.crt
+*.cer
+*.der
+
+# Bases de datos locales (contienen datos personales y fiscales)
+*.db
+*.db-wal
+*.db-shm
+*.db-journal
+*.sqlite
+*.sqlite3
+
+# Artefactos generados de facturas y pruebas
+test_output.xml
+factura_*.xml
+factura_sin_firma.xml
+factura_firmada.xml
+*.pdf
+*.zip
+
+# Logs
+*.log
+logs/
+
+# IDEs y sistema operativo
+.vscode/
+.idea/
+.DS_Store
+Thumbs.db

@@ -421,7 +421,6 @@ def crear_certificado_prueba(
         f.write(p12)
 
     print(f"Certificado de prueba creado: {ruta_salida}")
-    print(f"Password: {password}")
 
 
 # ─────────────────────────────────────────

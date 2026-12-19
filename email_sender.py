@@ -3,9 +3,11 @@ Envio de correo electronico con la factura PDF adjunta.
 Usa smtplib de la biblioteca estandar (sin dependencias extra).
 """
 
+import html
 import logging
 import smtplib
 import ssl
+from urllib.parse import quote
 from email.mime.application import MIMEApplication
 from email.mime.multipart import MIMEMultipart
 from email.mime.text import MIMEText
@@ -46,14 +48,17 @@ def enviar_factura_email(
     msg["Date"] = formatdate(localtime=True)
     msg["Subject"] = f"Factura Electronica {numero_factura}"
 
+    numero_html = html.escape(numero_factura, quote=True)
+    cufe_url = quote(cufe, safe="")
+
     cuerpo = f"""
     <html>
     <body style="font-family: Arial, sans-serif; color: #333;">
-      <h2 style="color: #1a5276;">Factura Electronica {numero_factura}</h2>
+      <h2 style="color: #1a5276;">Factura Electronica {numero_html}</h2>
       <p>Adjunto encontrara la factura electronica en formato PDF.</p>
       <p>Puede verificar su validez en el portal de la DIAN escaneando el codigo QR
          incluido en el PDF o ingresando a:</p>
-      <p><a href="https://catalogo-vpfe.dian.gov.co/document/searchqr?documentkey={cufe}">
+      <p><a href="https://catalogo-vpfe.dian.gov.co/document/searchqr?documentkey={cufe_url}">
          Consultar factura en la DIAN</a></p>
       <hr>
       <p style="font-size: 11px; color: #888;">

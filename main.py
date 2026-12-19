@@ -16,6 +16,7 @@ Endpoints:
 import asyncio
 import logging
 import os
+import re
 from datetime import datetime
 from decimal import Decimal
 from typing import Optional
@@ -78,10 +79,16 @@ EMPRESA_EMISORA = Empresa(
 
 CONFIG_DIAN = {
     "ambiente": _env("AMBIENTE_DIAN", "2"),
-    "clave_tecnica": _env("CLAVE_TECNICA", "fc8eac422eba16e22ffd8c6f94b3f40a6e38162c"),
+    "clave_tecnica": _env(
+        "CLAVE_TECNICA",
+        "" if _env("AMBIENTE_DIAN", "2") == "1" else "fc8eac422eba16e22ffd8c6f94b3f40a6e38162c",
+    ),
     "url_dian": _env("URL_DIAN", "https://vpfe-hab.dian.gov.co/WcfDianCustomerServices.svc"),
     "prefijo": _env("PREFIJO", "SETP"),
 }
+
+if CONFIG_DIAN["ambiente"] == "1" and not CONFIG_DIAN["clave_tecnica"]:
+    raise RuntimeError("CLAVE_TECNICA es obligatoria en ambiente de produccion.")
 
 CONFIG_SMTP = {
     "host": _env("SMTP_HOST", ""),
@@ -96,9 +103,17 @@ CONSECUTIVO_INICIAL = int(_env("CONSECUTIVO_INICIAL", "990000000"))
 # ── Inicializar modulos ────────────────────────────
 
 CERT_PATH = _env("CERT_PATH", "certificado_prueba.p12")
-CERT_PASS = _env("CERT_PASSWORD", "prueba123")
+CERT_PASS = _env(
+    "CERT_PASSWORD",
+    "" if CONFIG_DIAN["ambiente"] == "1" else "prueba123",
+)
 
-if not os.path.exists(CERT_PATH):
+if CONFIG_DIAN["ambiente"] == "1":
+    if not CERT_PASS:
+        raise RuntimeError("CERT_PASSWORD es obligatorio en ambiente de produccion.")
+    if not os.path.exists(CERT_PATH):
+        raise RuntimeError("No se encontro el certificado digital configurado en CERT_PATH.")
+elif not os.path.exists(CERT_PATH):
     log.info("Creando certificado de prueba...")
     crear_certificado_prueba(CERT_PATH, CERT_PASS)
 
@@ -268,12 +283,18 @@ app = FastAPI(
     version="2.0.0",
 )
 
+CORS_ORIGINS = [
+    origin.strip()
+    for origin in _env("CORS_ORIGINS", "http://localhost:3000,http://127.0.0.1:3000").split(",")
+    if origin.strip()
+]
+
 app.add_middleware(
     CORSMiddleware,
-    allow_origins=["*"],
-    allow_credentials=True,
-    allow_methods=["*"],
-    allow_headers=["*"],
+    allow_origins=CORS_ORIGINS,
+    allow_credentials="*" not in CORS_ORIGINS,
+    allow_methods=["GET", "POST", "OPTIONS"],
+    allow_headers=["Content-Type", "Authorization"],
 )
 
 
@@ -411,7 +432,7 @@ async def crear_factura(datos: FacturaRequest):
         log.error(f"Error generando XML: {e}")
         raise HTTPException(
             status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
-            detail=f"Error generando XML: {str(e)}",
+            detail="Error interno generando XML.",
         )
 
     # ── 5. Firmar XML ─────────────────────────────
@@ -421,7 +442,7 @@ async def crear_factura(datos: FacturaRequest):
         log.error(f"Error firmando XML: {e}")
         raise HTTPException(
             status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
-            detail=f"Error en firma digital: {str(e)}",
+            detail="Error interno en firma digital.",
         )
 
     log.info(f"XML firmado: {len(xml_firmado)} bytes")
@@ -439,7 +460,7 @@ async def crear_factura(datos: FacturaRequest):
         log.error(f"Error enviando a DIAN: {e}")
         raise HTTPException(
             status_code=status.HTTP_502_BAD_GATEWAY,
-            detail=f"Error comunicandose con la DIAN: {str(e)}",
+            detail="Error comunicandose con la DIAN.",
         )
 
     aprobada = respuesta_dian["codigo"] == "00"
@@ -592,11 +613,12 @@ def descargar_pdf(numero_factura: str):
     if not pdf_bytes:
         raise HTTPException(status_code=404, detail="PDF aun no generado")
 
+    safe_filename = re.sub(r"[^A-Za-z0-9._-]", "_", numero_factura)
     return Response(
         content=pdf_bytes,
         media_type="application/pdf",
         headers={
-            "Content-Disposition": f"attachment; filename={numero_factura}.pdf"
+            "Content-Disposition": f'attachment; filename="{safe_filename}.pdf"'
         },
     )
 
@@ -615,10 +637,11 @@ def descargar_xml(numero_factura: str):
     if not xml_bytes:
         raise HTTPException(status_code=404, detail="XML no encontrado")
 
+    safe_filename = re.sub(r"[^A-Za-z0-9._-]", "_", numero_factura)
     return Response(
         content=xml_bytes,
         media_type="application/xml",
         headers={
-            "Content-Disposition": f"attachment; filename={numero_factura}.xml"
+            "Content-Disposition": f'attachment; filename="{safe_filename}.xml"'
         },
     )
